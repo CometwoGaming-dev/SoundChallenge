@@ -1,0 +1,66 @@
+name: Build Sound Challenge
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find or unzip the source
+        run: |
+          if [ ! -f xmake.lua ]; then
+            test -f SoundChallenge.zip || { echo "::error::Upload SoundChallenge.zip to the repository root"; exit 1; }
+            unzip -q SoundChallenge.zip -d unzipped
+          fi
+          dir=$(dirname "$(find . -maxdepth 3 -name xmake.lua | head -1)")
+          test -f "$dir/src/soundchallenge/Audio.cpp" || { echo "::error::Sound Challenge source not found"; exit 1; }
+          echo "DIR=$dir" >> "$GITHUB_ENV"
+          # sounds uploaded next to the ZIP are used too
+          if [ "$dir" != "." ] && [ -d sounds ]; then cp -r sounds/. "$dir/sounds/"; fi
+      - name: Test the scorer and WAV reader
+        run: |
+          cd "$DIR"
+          g++ -std=c++20 -O2 -Isrc tests/test_score.cpp src/soundchallenge/sound_score.cpp -o /tmp/score && /tmp/score
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+          ffmpeg -loglevel error -f lavfi -i sine=d=0.5 -ar 48000 -ac 1 -c:a pcm_s16le /tmp/tone.wav
+          g++ -std=c++20 -Isrc tests/test_wav.cpp -o /tmp/wav && /tmp/wav /tmp/tone.wav
+      - name: Convert sounds
+        run: |
+          cd "$DIR"
+          mkdir -p sounds_wav
+          shopt -s nullglob nocaseglob
+          for f in sounds/*.{ogg,wav,mp3}; do
+            n=$(basename "${f%.*}")
+            ffmpeg -loglevel error -y -i "$f" -t 8 -ac 1 -ar 48000 -c:a pcm_s16le "sounds_wav/$n.wav" || { echo "::error::Cannot convert $f"; exit 1; }
+          done
+          files=(sounds_wav/*.wav)
+          echo "${#files[@]} sounds"
+          [ ${#files[@]} -gt 0 ] || echo "::warning::No sounds added. The mod will build but cannot start a challenge."
+      - uses: xmake-io/github-action-setup-xmake@v1
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r28c
+      - name: Build
+        run: |
+          set -o pipefail
+          cd "$DIR"
+          xmake f -y -p android -a arm64-v8a -m release --ndk=${{ steps.ndk.outputs.ndk-path }} --ndk_sdkver=28 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          xmake -y -v 2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp build/android/arm64-v8a/release/ReachVisualization.mcmod "$GITHUB_WORKSPACE/out/SoundChallenge.mcmod"
+      - name: Show errors
+        if: failure()
+        run: grep -n -B2 -A5 'error:' build.log | head -100 || true
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SoundChallenge-mcmod
+          path: out/SoundChallenge.mcmod
+          if-no-files-found: error
